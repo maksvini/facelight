@@ -1,0 +1,40 @@
+# facelight: example config. Copy to ~/.config/facelight/config.toml and edit.
+# Every key is optional; command-line flags override this file. Unknown keys are an error.
+
+# Where the processed video goes: "pipewire" (default) or "v4l2" (v4l2loopback device, for V4L2-only apps).
+sink = "pipewire"
+# Only for sink = "v4l2": the v4l2loopback device, found by its card label, or set the path explicitly.
+v4l2_label = "Facelight Camera"
+# v4l2_output = "/dev/video42"
+
+# Virtual camera size and frame rate. Without Center Stage the camera is captured at this size.
+output = "1280x720"
+fps = 30
+
+# Auto-framing (crop and follow the face). Off by default; captures 1920x1080 when on.
+center_stage = false
+# max_zoom = 1.8
+
+# Digital relight of the face (0 = off, 1 = full). Gentle by default: the camera's own
+# face-metered exposure (hw_ae) does most of the work.
+relight = 0.35
+face_brightness = 0.48
+
+# Face-metered hardware exposure (UVC "region of interest" control).
+hw_ae = true
+# Which camera node gets the ROI controls. Default: the camera facelight captures from.
+# e.g. a Luxvisions built-in camera, USB id 30c9:00f8:
+# camera_usb_id = "30c9:00f8"
+# v4l2_control_device = "/dev/v4l/by-id/usb-...-video-index0"
+roi_expand = 1.35        # metering window = face box x this
+roi_max_hz = 3.0         # at most this many ROI updates per second
+roi_hold = 1.5           # seconds without a face before metering the centre again
+roi_deadzone_pos = 0.05  # ignore centre moves below this fraction of the sensor width
+roi_deadzone_size = 0.15 # ignore size changes below this fraction
+roi_map = "center-crop"  # how the capture frame sits on the sensor: "center-crop" or "stretch"
+roi_offset_x = 0.0       # manual correction in sensor pixels
+roi_offset_y = 0.0
+roi_scale = 1.0
+
+# Seconds to keep the camera open after the last app stops watching.
+idle = 3.0

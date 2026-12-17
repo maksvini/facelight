@@ -1,0 +1,35 @@
+[package]
+name = "facelight"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Face-aware webcam processing (face-metered exposure, relighting) as a virtual camera"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+publish = false
+keywords = ["pipewire", "webcam", "v4l2loopback", "face-detection", "virtual-camera"]
+categories = ["multimedia::video", "command-line-utilities"]
+
+[features]
+default = ["avx2"]
+# Use libfacedetection's AVX2/FMA kernels on x86_64 (checked at startup). Disable for older CPUs.
+avx2 = []
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+fast_image_resize = "6"
+libc = "0.2.191"
+pipewire = { version = "0.10", features = ["v0_3_44"] }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+yuv = "0.8"
+zune-jpeg = "0.5"
+
+[build-dependencies]
+cc = "1.11.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

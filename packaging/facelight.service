@@ -1,0 +1,41 @@
+# facelight: systemd user service. Installed by scripts/install.sh, removed by scripts/rollback.sh.
+# The real camera is opened only while an app reads the virtual camera; idle cost is ~0 CPU.
+[Unit]
+Description=Facelight virtual camera (face-metered exposure and relighting)
+After=pipewire.service wireplumber.service
+Wants=pipewire.service
+# Stop retrying if it keeps failing (e.g. the v4l2loopback module is not loaded).
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/facelight
+# Belt and braces: whatever happened (even SIGKILL or a crash), leave the camera metering the full sensor.
+ExecStopPost=-%h/.local/bin/facelight --reset-roi
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5
+
+# Background priority; the work is a few ms per frame while a call is running.
+Nice=5
+IOSchedulingClass=idle
+# Limits well above the targets (< 15 % of one core in a call, ~0 when idle, < 100 MB).
+CPUQuota=80%
+MemoryHigh=200M
+MemoryMax=400M
+TasksMax=32
+LimitNOFILE=256
+
+# No privileges, no network (PipeWire is a Unix socket; V4L2 needs only device files).
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=default.target
