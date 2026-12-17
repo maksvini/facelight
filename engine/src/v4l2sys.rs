@@ -59,6 +59,8 @@ pub const V4L2_CTRL_WHICH_MAX_VAL: u32 = 0x0f03_0000;
 const V4L2_CID_USER_UVC_BASE: u32 = 0x0098_0900 + 0x11e0;
 pub const V4L2_CID_UVC_REGION_OF_INTEREST_RECT: u32 = V4L2_CID_USER_UVC_BASE + 1;
 pub const V4L2_CID_UVC_REGION_OF_INTEREST_AUTO: u32 = V4L2_CID_USER_UVC_BASE + 2;
+/// `exposure_dynamic_framerate`: 1 lets auto exposure lower the frame rate in dim light.
+pub const V4L2_CID_EXPOSURE_AUTO_PRIORITY: u32 = 0x009a_0903;
 /// Bit of `region_of_interest_auto_ctrls`: auto exposure meters on the ROI.
 pub const V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE: i32 = 1 << 0;
 

@@ -14,7 +14,7 @@ use clap::Parser;
 use facelight::ae_roi::{self, HwAe, RoiController, RoiParams, V4l2RoiDevice};
 use facelight::camera::{self, InFormat, Mode};
 use facelight::capture_v4l2::V4l2Capture;
-use facelight::config::{self, CaptureBackend, Cli, Settings, SinkKind, Size};
+use facelight::config::{self, CaptureBackend, Cli, RunMode, Settings, SinkKind, Size};
 use facelight::convert::{self, Converter, Plane};
 use facelight::detector::Detector;
 use facelight::framer::{Framer, Params};
@@ -674,8 +674,9 @@ impl State {
             .as_deref()
             .and_then(ae_roi::read_active_device)
             .filter(|(p, _)| *p == path)
-            .and_then(|(_, r)| r);
-        match V4l2RoiDevice::open(&path, found) {
+            .map(|(_, r)| r)
+            .unwrap_or_default();
+        match V4l2RoiDevice::open(&path, &found, &self.s.control_locks()) {
             Ok(dev) => {
                 let mut map = dev.caps.sensor_map(self.s.roi_map);
                 map.offset_x = self.s.roi_offset_x;
@@ -704,7 +705,7 @@ impl State {
                 }
                 // Record the node before the first write, so even a SIGKILL can be undone exactly.
                 if let Some(f) = &self.roi_state_file
-                    && let Err(e) = ae_roi::record_active_device(f, &path, dev.caps.restore)
+                    && let Err(e) = ae_roi::record_active_device(f, &path, dev.caps.restore, &dev.caps.ctrls)
                 {
                     eprintln!("facelight: could not record {} ({e}); --reset-roi will guess the camera", f.display());
                 }
@@ -978,7 +979,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // else, if a PipeWire source was chosen by name, we cannot tell which node it is: do nothing
         // rather than touch the wrong camera; else the only/first UVC camera.
         let recorded = roi_state_file.as_deref().and_then(ae_roi::read_active_device);
-        let found = recorded.as_ref().and_then(|r| r.1);
+        let found = recorded.as_ref().map(|r| r.1.clone()).unwrap_or_default();
         let explicit = s.v4l2_control_device.is_some() || s.camera_usb_id.is_some();
         let dev = match recorded {
             Some((d, _)) => d,
@@ -989,18 +990,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             None => resolve_roi_device(&s, None).ok_or("no UVC camera found")?,
         };
-        let caps = ae_roi::reset_device(&dev, found).map_err(|e| format!("{}: {e}", dev.display()))?;
+        let caps = ae_roi::reset_device(&dev, &found).map_err(|e| format!("{}: {e}", dev.display()))?;
         if let Some(f) = &roi_state_file {
             ae_roi::clear_active_device(f);
         }
         let d = caps.restore;
         println!("{}: ROI reset to {}x{}+{}+{}", dev.display(), d.width, d.height, d.left, d.top);
+        for l in &caps.ctrls {
+            println!("{}: control 0x{:08x} reset to {}", dev.display(), l.id, l.restore);
+        }
         return Ok(());
     }
     // Before any thread exists (PipeWire, YuNet, ROI, usage watcher).
     block_shutdown_signals();
     ae_roi::install_panic_hook();
     check_cpu();
+
+    if s.mode == RunMode::Control && !cli.list_cameras {
+        let dev = match &s.source {
+            Some(src) if src.starts_with("/dev/") => PathBuf::from(src),
+            Some(src) => return Err(format!("--source \"{src}\": control mode needs a /dev/videoN camera node").into()),
+            None => resolve_roi_device(&s, None).ok_or("no UVC camera found (set camera_usb_id or v4l2_control_device)")?,
+        };
+        return facelight::control::run(s, dev, roi_state_file);
+    }
 
     // Resolve the loopback device first so discovery can skip it (sysfs only, opens nothing).
     let loopback_path = match s.sink {

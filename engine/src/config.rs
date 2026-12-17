@@ -64,9 +64,21 @@ pub enum CaptureBackend {
     Pipewire,
 }
 
+#[derive(clap::ValueEnum, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RunMode {
+    /// Tune the real camera while any app uses it (no virtual camera)
+    Control,
+    /// Publish a processed virtual camera (v4l2loopback or PipeWire node)
+    Virtual,
+}
+
 /// Effective settings.
 #[derive(Clone, Debug)]
 pub struct Settings {
+    pub mode: RunMode,
+    pub lock_fps: bool,
+    pub analysis_fps: f64,
     pub source: Option<String>,
     pub capture_backend: CaptureBackend,
     pub sink: SinkKind,
@@ -109,6 +121,9 @@ pub const DEFAULT_LABEL: &str = "Facelight Camera";
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            mode: RunMode::Control,
+            lock_fps: true,
+            analysis_fps: 4.0,
             source: None,
             capture_backend: CaptureBackend::V4l2,
             sink: SinkKind::Pipewire,
@@ -153,6 +168,9 @@ impl Default for Settings {
 #[derive(Deserialize, Default, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
+    pub mode: Option<RunMode>,
+    pub lock_fps: Option<bool>,
+    pub analysis_fps: Option<f64>,
     pub source: Option<String>,
     pub capture_backend: Option<CaptureBackend>,
     pub sink: Option<SinkKind>,
@@ -195,8 +213,8 @@ pub struct FileConfig {
 #[command(
     name = "facelight",
     version,
-    about = "Face-aware webcam processing: face-metered exposure and gentle relighting, \
-             published as a virtual camera (v4l2loopback or PipeWire)",
+    about = "Face-metered exposure for webcams: while any app uses the camera, facelight meters \
+             the camera's auto exposure on your face (default), or publishes a processed virtual camera",
     max_term_width = 100
 )]
 pub struct Cli {
@@ -212,6 +230,16 @@ pub struct Cli {
     /// Config file [default: $XDG_CONFIG_HOME/facelight/config.toml, if it exists]
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
+
+    /// control: tune the real camera while apps use it; virtual: publish a virtual camera [default: control]
+    #[arg(long, value_enum)]
+    pub mode: Option<RunMode>,
+    /// Keep the camera at its full frame rate in dim light (exposure_dynamic_framerate=0) [default: true]
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+    pub lock_fps: Option<bool>,
+    /// Face detections per second in control mode [default: 4]
+    #[arg(long)]
+    pub analysis_fps: Option<f64>,
 
     /// Camera to use: node name, description or id from --list-cameras [default: first camera]
     #[arg(short, long)]
@@ -361,7 +389,7 @@ pub fn resolve(cli: &Cli, file: FileConfig) -> Result<Settings, String> {
         ($($f:ident),* $(,)?) => { $( if let Some(v) = cli.$f.clone().or(file.$f) { s.$f = v; } )* };
     }
     merge!(
-        capture_backend, sink, v4l2_label, fps, center_stage, max_zoom, face_scale, hold, filter, face_brightness, relight,
+        mode, lock_fps, analysis_fps, capture_backend, sink, v4l2_label, fps, center_stage, max_zoom, face_scale, hold, filter, face_brightness, relight,
         det_fps, det_width, threshold, idle, name, description, hw_ae, roi_expand, roi_max_hz, roi_hold,
         roi_deadzone_pos, roi_deadzone_size, roi_map, roi_offset_x, roi_offset_y, roi_scale, debug, verbose,
     );
@@ -386,6 +414,7 @@ pub fn resolve(cli: &Cli, file: FileConfig) -> Result<Settings, String> {
     check((0.1..=0.9).contains(&s.face_brightness), "face_brightness must be 0.1..0.9")?;
     check(s.det_fps > 0.0 && s.det_fps <= 60.0, "det_fps must be 0..60")?;
     check(s.idle >= 0.0, "idle must be >= 0")?;
+    check(s.analysis_fps > 0.0 && s.analysis_fps <= 30.0, "analysis_fps must be 0..30")?;
     check(s.roi_expand >= 1.0 && s.roi_expand <= 4.0, "roi_expand must be 1..4")?;
     check(s.roi_max_hz > 0.0 && s.roi_max_hz <= 10.0, "roi_max_hz must be 0..10")?;
     check(s.roi_scale > 0.25 && s.roi_scale < 4.0, "roi_scale must be 0.25..4")?;
@@ -394,6 +423,13 @@ pub fn resolve(cli: &Cli, file: FileConfig) -> Result<Settings, String> {
         s.max_zoom = 1.0;
     }
     Ok(s)
+}
+
+impl Settings {
+    /// Controls held for a capture session: (V4L2 control id, value).
+    pub fn control_locks(&self) -> Vec<(u32, i32)> {
+        if self.lock_fps { vec![(crate::v4l2sys::V4L2_CID_EXPOSURE_AUTO_PRIORITY, 0)] } else { vec![] }
+    }
 }
 
 #[cfg(test)]
@@ -407,6 +443,9 @@ mod tests {
     #[test]
     fn defaults_are_mvp_defaults() {
         let s = resolve(&cli(&[]), FileConfig::default()).unwrap();
+        assert_eq!(s.mode, RunMode::Control);
+        assert!(s.lock_fps);
+        assert_eq!(s.control_locks().len(), 1);
         assert!(!s.center_stage);
         assert_eq!(s.max_zoom, 1.0);
         assert!(s.hw_ae);

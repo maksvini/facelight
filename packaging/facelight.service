@@ -1,7 +1,7 @@
-# facelight: systemd user service. Installed by scripts/install.sh, removed by scripts/rollback.sh.
-# The real camera is opened only while an app reads the virtual camera; idle cost is ~0 CPU.
+# facelight — systemd user service. Installed by scripts/install.sh, removed by scripts/rollback.sh.
+# Default control mode: while any app uses the camera, meter its exposure on the face; idle cost is ~0 CPU.
 [Unit]
-Description=Facelight virtual camera (face-metered exposure and relighting)
+Description=Facelight (face-metered webcam exposure)
 After=pipewire.service wireplumber.service
 Wants=pipewire.service
 # Stop retrying if it keeps failing (e.g. the v4l2loopback module is not loaded).

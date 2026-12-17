@@ -22,7 +22,7 @@ struct Done {
 }
 
 /// Mean BT.601 luma (0..1) of the inner face (skin, not hair or background), in thumbnail coords.
-fn face_luma(bgr: &[u8], w: u32, h: u32, f: &Face) -> f32 {
+pub fn face_luma(bgr: &[u8], w: u32, h: u32, f: &Face) -> f32 {
     let x0 = (f.x + 0.25 * f.w).max(0.0) as u32;
     let x1 = ((f.x + 0.75 * f.w) as u32).min(w);
     let y0 = (f.y + 0.30 * f.h).max(0.0) as u32;

@@ -184,6 +184,17 @@ impl RoiController {
     pub fn full(&self) -> SensorRect {
         self.map.bounds
     }
+
+    /// The camera mode changed (control mode follows whatever the app picked).
+    pub fn set_frame(&mut self, frame_w: u32, frame_h: u32) {
+        let (w, h) = (frame_w as f32, frame_h as f32);
+        if (w, h) != (self.fw, self.fh) {
+            self.fw = w;
+            self.fh = h;
+            self.face = None;
+            self.written = None; // rewrite on the next poll
+        }
+    }
     pub fn written(&self) -> Option<(SensorRect, Aim)> {
         self.written
     }
@@ -273,7 +284,7 @@ pub trait RoiControls: Send {
 }
 
 /// What the camera reports about its ROI control.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RoiCaps {
     /// Driver default. NB: UVC reports it for the last committed mode, e.g. (0,243)/2592x1458 —
     /// the 16:9 area — while streaming 720p; exactly the area the capture frame covers.
@@ -284,6 +295,43 @@ pub struct RoiCaps {
     pub min: Option<SensorRect>,
     pub max: Option<SensorRect>,
     pub auto_default: i32,
+    /// Other controls set for the session (e.g. the frame-rate lock) and their values to put back.
+    pub ctrls: Vec<CtrlLock>,
+}
+
+/// An integer control set for the session (`value`) and put back afterwards (`restore`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CtrlLock {
+    pub id: u32,
+    pub value: i32,
+    pub restore: i32,
+}
+
+/// What an earlier run recorded (see [`record_active_device`]): the ROI rectangle and the other
+/// controls' values found before that run touched them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recorded {
+    pub rect: Option<SensorRect>,
+    pub ctrls: Vec<(u32, i32)>,
+}
+
+/// Which controls to set and what to put back. `wanted`: (id, value) to set for the session;
+/// `recorded`: values left in the record of a crashed run (they win over the current value, which
+/// may still be ours); `current`: reads a control (None = the camera has no such control).
+/// Controls only in `recorded` are restored without being set.
+pub fn plan_locks(wanted: &[(u32, i32)], recorded: &[(u32, i32)], current: impl Fn(u32) -> Option<i32>) -> Vec<CtrlLock> {
+    let mut out: Vec<CtrlLock> = Vec::new();
+    let ids = wanted.iter().map(|w| w.0).chain(recorded.iter().map(|r| r.0));
+    for id in ids {
+        if out.iter().any(|l| l.id == id) {
+            continue;
+        }
+        let Some(cur) = current(id) else { continue };
+        let restore = recorded.iter().find(|r| r.0 == id).map(|r| r.1).unwrap_or(cur);
+        let value = wanted.iter().find(|w| w.0 == id).map(|w| w.1).unwrap_or(restore);
+        out.push(CtrlLock { id, value, restore });
+    }
+    out
 }
 
 impl RoiCaps {
@@ -321,8 +369,9 @@ pub fn restore_target(found: Option<SensorRect>, default: SensorRect) -> SensorR
 }
 
 impl V4l2RoiDevice {
-    /// `found`: the rectangle to put back if known from an earlier, crashed run.
-    pub fn open(path: &Path, found: Option<SensorRect>) -> io::Result<Self> {
+    /// `found`: what to put back if known from an earlier, crashed run. `locks`: other controls
+    /// (id, value) to hold for the session, e.g. the frame-rate lock; missing ones are skipped.
+    pub fn open(path: &Path, found: &Recorded, locks: &[(u32, i32)]) -> io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         let f = std::fs::OpenOptions::new()
             .read(true)
@@ -354,10 +403,31 @@ impl V4l2RoiDevice {
         {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "camera cannot meter exposure on the ROI"));
         }
-        let restore = restore_target(found.or(Some(current)), default);
-        let dev = Self { fd, path: path.to_owned(), caps: RoiCaps { default, restore, min, max, auto_default } };
-        set_emergency(Some(Emergency { path: dev.path.clone(), rect: restore, fallback: default, auto: auto_default }));
+        let restore = restore_target(found.rect.or(Some(current)), default);
+        let ctrls = plan_locks(locks, &found.ctrls, |id| sys::get_int(raw, id, sys::V4L2_CTRL_WHICH_CUR_VAL).ok());
+        let caps = RoiCaps { default, restore, min, max, auto_default, ctrls };
+        let dev = Self { fd, path: path.to_owned(), caps };
+        set_emergency(Some(Emergency {
+            path: dev.path.clone(),
+            rect: restore,
+            fallback: default,
+            auto: auto_default,
+            ctrls: dev.caps.ctrls.clone(),
+        }));
         Ok(dev)
+    }
+}
+
+impl V4l2RoiDevice {
+    /// Size of the mode the camera is set to (by whichever app streams it).
+    pub fn capture_size(&self) -> io::Result<(u32, u32)> {
+        let mut fmt: sys::v4l2_format = sys::zeroed();
+        fmt.type_ = sys::V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        // SAFETY: fmt is a v4l2_format.
+        unsafe { sys::ioctl(self.fd.as_raw_fd(), sys::VIDIOC_G_FMT, &mut fmt)? };
+        // SAFETY: the driver filled in `pix` for a capture buffer type.
+        let pix = unsafe { fmt.fmt.pix };
+        Ok((pix.width, pix.height))
     }
 }
 
@@ -367,7 +437,15 @@ impl RoiControls for V4l2RoiDevice {
         let id = sys::V4L2_CID_UVC_REGION_OF_INTEREST_AUTO;
         let cur = sys::get_int(fd, id, sys::V4L2_CTRL_WHICH_CUR_VAL)?;
         let want = cur | sys::V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE;
-        if want != cur { sys::set_int(fd, id, want) } else { Ok(()) }
+        if want != cur {
+            sys::set_int(fd, id, want)?;
+        }
+        for l in &self.caps.ctrls {
+            if l.value != l.restore {
+                sys::set_int(fd, l.id, l.value)?;
+            }
+        }
+        Ok(())
     }
     fn set_roi(&mut self, r: SensorRect) -> io::Result<()> {
         sys::set_rect(self.fd.as_raw_fd(), sys::V4L2_CID_UVC_REGION_OF_INTEREST_RECT, r)
@@ -378,7 +456,13 @@ impl RoiControls for V4l2RoiDevice {
         // The full sensor may be refused while a narrower mode streams: fall back to the default.
         let a = sys::set_rect(fd, id, self.caps.restore).or_else(|_| sys::set_rect(fd, id, self.caps.default));
         let b = sys::set_int(fd, sys::V4L2_CID_UVC_REGION_OF_INTEREST_AUTO, self.caps.auto_default);
-        a.and(b)
+        let mut c = Ok(());
+        for l in &self.caps.ctrls {
+            if let Err(e) = sys::set_int(fd, l.id, l.restore) {
+                c = Err(e);
+            }
+        }
+        a.and(b).and(c)
     }
 }
 
@@ -389,6 +473,7 @@ struct Emergency {
     rect: SensorRect,
     fallback: SensorRect,
     auto: i32,
+    ctrls: Vec<CtrlLock>,
 }
 
 static EMERGENCY: Mutex<Option<Emergency>> = Mutex::new(None);
@@ -410,6 +495,9 @@ pub fn emergency_restore() {
                 let _ = sys::set_rect(fd, id, e.fallback);
             }
             let _ = sys::set_int(fd, sys::V4L2_CID_UVC_REGION_OF_INTEREST_AUTO, e.auto);
+            for l in &e.ctrls {
+                let _ = sys::set_int(fd, l.id, l.restore);
+            }
         }
     }
 }
@@ -481,18 +569,22 @@ pub fn active_device_file(runtime_dir: Option<&Path>, instance: &str) -> Option<
     Some(dir.join("facelight").join(format!("{safe}.roi-device")))
 }
 
-/// Records the node and the rectangle to restore ("path\nleft top width height\n").
-pub fn record_active_device(file: &Path, dev: &Path, restore: SensorRect) -> io::Result<()> {
+/// Records the node, the rectangle and the other controls to restore
+/// ("path\nleft top width height\nctrl ID VALUE\n...").
+pub fn record_active_device(file: &Path, dev: &Path, restore: SensorRect, ctrls: &[CtrlLock]) -> io::Result<()> {
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d)?;
     }
     let tmp = file.with_extension("tmp");
-    let text = format!("{}\n{} {} {} {}\n", dev.display(), restore.left, restore.top, restore.width, restore.height);
+    let mut text = format!("{}\n{} {} {} {}\n", dev.display(), restore.left, restore.top, restore.width, restore.height);
+    for l in ctrls {
+        text.push_str(&format!("ctrl {} {}\n", l.id, l.restore));
+    }
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, file)
 }
 
-pub fn read_active_device(file: &Path) -> Option<(PathBuf, Option<SensorRect>)> {
+pub fn read_active_device(file: &Path) -> Option<(PathBuf, Recorded)> {
     let s = std::fs::read_to_string(file).ok()?;
     let mut lines = s.lines();
     let path = lines.next()?.trim();
@@ -506,7 +598,16 @@ pub fn read_active_device(file: &Path) -> Option<(PathBuf, Option<SensorRect>)> 
             _ => None,
         }
     });
-    Some((PathBuf::from(path), rect))
+    let ctrls = lines
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            match (w.next(), w.next().and_then(|x| x.parse().ok()), w.next().and_then(|x| x.parse().ok())) {
+                (Some("ctrl"), Some(id), Some(v)) => Some((id, v)),
+                _ => None,
+            }
+        })
+        .collect();
+    Some((PathBuf::from(path), Recorded { rect, ctrls }))
 }
 
 pub fn clear_active_device(file: &Path) {
@@ -514,8 +615,8 @@ pub fn clear_active_device(file: &Path) {
 }
 
 /// `facelight --reset-roi`: put the ROI controls of `path` back to their defaults.
-pub fn reset_device(path: &Path, found: Option<SensorRect>) -> io::Result<RoiCaps> {
-    let mut d = V4l2RoiDevice::open(path, found)?;
+pub fn reset_device(path: &Path, found: &Recorded) -> io::Result<RoiCaps> {
+    let mut d = V4l2RoiDevice::open(path, found, &[])?;
     d.restore()?;
     set_emergency(None);
     Ok(d.caps)
@@ -601,6 +702,10 @@ impl HwAe {
 
     pub fn on_faces(&mut self, faces: &[Face], t: f64) {
         self.ctl.on_faces(faces, t);
+    }
+
+    pub fn set_frame(&mut self, frame_w: u32, frame_h: u32) {
+        self.ctl.set_frame(frame_w, frame_h);
     }
 
     pub fn step(&mut self, t: f64) {
@@ -983,8 +1088,10 @@ mod tests {
         assert_eq!(f, dir.join("facelight").join("face_light.roi-device"));
         assert_eq!(read_active_device(&f), None);
         let full = SensorRect { left: 0, top: 0, width: 2596, height: 1948 };
-        record_active_device(&f, Path::new("/dev/video2"), full).unwrap();
-        assert_eq!(read_active_device(&f), Some((PathBuf::from("/dev/video2"), Some(full))));
+        let lock = CtrlLock { id: 0x009a0903, value: 0, restore: 1 };
+        record_active_device(&f, Path::new("/dev/video2"), full, &[lock]).unwrap();
+        let want = Recorded { rect: Some(full), ctrls: vec![(0x009a0903, 1)] };
+        assert_eq!(read_active_device(&f), Some((PathBuf::from("/dev/video2"), want)));
         clear_active_device(&f);
         assert_eq!(read_active_device(&f), None);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1000,6 +1107,21 @@ mod tests {
         assert_eq!(restore_target(Some(face), mode), mode);
         assert_eq!(restore_target(None, mode), mode);
         assert!(covers(factory, mode) && !covers(mode, factory));
+    }
+
+    #[test]
+    fn locks_remember_the_value_found_and_skip_missing_controls() {
+        let cur = |id: u32| match id {
+            1 => Some(1),
+            2 => Some(7),
+            _ => None,
+        };
+        // Fresh start: restore what the camera has now.
+        assert_eq!(plan_locks(&[(1, 0), (9, 0)], &[], cur), vec![CtrlLock { id: 1, value: 0, restore: 1 }]);
+        // After a crash the current value may be ours: the record wins.
+        assert_eq!(plan_locks(&[(1, 0)], &[(1, 1)], |_| Some(0)), vec![CtrlLock { id: 1, value: 0, restore: 1 }]);
+        // --reset-roi: nothing wanted, recorded controls are still put back.
+        assert_eq!(plan_locks(&[], &[(2, 3)], cur), vec![CtrlLock { id: 2, value: 3, restore: 3 }]);
     }
 
     #[test]

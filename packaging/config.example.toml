@@ -1,9 +1,16 @@
-# facelight: example config. Copy to ~/.config/facelight/config.toml and edit.
+# facelight — example config. Copy to ~/.config/facelight/config.toml and edit.
 # Every key is optional; command-line flags override this file. Unknown keys are an error.
 
-# Where the processed video goes: "pipewire" (default) or "v4l2" (v4l2loopback device, for V4L2-only apps).
-sink = "pipewire"
-# Only for sink = "v4l2": the v4l2loopback device, found by its card label, or set the path explicitly.
+# "control" (default): no virtual camera; while any app uses the real camera, meter its auto
+# exposure on the face and hold its frame rate, then restore everything.
+# "virtual": publish a processed virtual camera (settings below marked virtual).
+mode = "control"
+lock_fps = true          # exposure_dynamic_framerate=0 while in use (no drop to ~20 fps in dim light)
+analysis_fps = 4.0       # face detections per second in control mode
+
+# virtual: where the processed video goes: "v4l2" (v4l2loopback device, all V4L2 apps) or "pipewire".
+sink = "v4l2"
+# v4l2loopback device: found by its card label; or set the path explicitly.
 v4l2_label = "Facelight Camera"
 # v4l2_output = "/dev/video42"
 
@@ -23,7 +30,7 @@ face_brightness = 0.48
 # Face-metered hardware exposure (UVC "region of interest" control).
 hw_ae = true
 # Which camera node gets the ROI controls. Default: the camera facelight captures from.
-# e.g. a Luxvisions built-in camera, USB id 30c9:00f8:
+# Example: Luxvisions built-in camera of some Lenovo Legion laptops:
 # camera_usb_id = "30c9:00f8"
 # v4l2_control_device = "/dev/v4l/by-id/usb-...-video-index0"
 roi_expand = 1.35        # metering window = face box x this
