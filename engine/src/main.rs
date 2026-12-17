@@ -703,11 +703,13 @@ impl State {
                         dev.caps.max.map(|r| (r.width, r.height)),
                     );
                 }
-                // Record the node before the first write, so even a SIGKILL can be undone exactly.
-                if let Some(f) = &self.roi_state_file
-                    && let Err(e) = ae_roi::record_active_device(f, &path, dev.caps.restore, &dev.caps.ctrls)
-                {
-                    eprintln!("facelight: could not record {} ({e}); --reset-roi will guess the camera", f.display());
+                // Record the node before the first write, so even a SIGKILL can be undone exactly;
+                // without a record nothing is changed.
+                if let Err(e) = ae_roi::record_before_writing(self.roi_state_file.as_deref(), &dev) {
+                    if !std::mem::replace(&mut self.roi_warned, true) {
+                        eprintln!("facelight: {e}; leaving the camera's controls alone");
+                    }
+                    return;
                 }
                 self.roi = Some(HwAe::start(Box::new(dev), RoiController::new(p, map, w, h)));
             }
@@ -990,10 +992,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             None => resolve_roi_device(&s, None).ok_or("no UVC camera found")?,
         };
-        let caps = ae_roi::reset_device(&dev, &found).map_err(|e| format!("{}: {e}", dev.display()))?;
-        if let Some(f) = &roi_state_file {
-            ae_roi::clear_active_device(f);
-        }
+        let caps = ae_roi::finish_reset(roi_state_file.as_deref(), ae_roi::reset_device(&dev, &found))
+            .map_err(|e| format!("{}: {e} (record kept; run --reset-roi again)", dev.display()))?;
         let d = caps.restore;
         println!("{}: ROI reset to {}x{}+{}+{}", dev.display(), d.width, d.height, d.left, d.top);
         for l in &caps.ctrls {

@@ -163,10 +163,15 @@ fn start_session(ctl: &Rc<RefCell<Ctl>>) {
                 hold_s: c.s.roi_hold,
                 ..Default::default()
             };
-            if let Some(f) = &c.state_file
-                && let Err(e) = ae_roi::record_active_device(f, &c.dev, dev.caps.restore, &dev.caps.ctrls)
-            {
-                eprintln!("facelight: could not record {} ({e}); --reset-roi will guess the camera", f.display());
+            match ae_roi::record_before_writing(c.state_file.as_deref(), &dev) {
+                Ok(()) => {}
+                Err(e) => {
+                    if !std::mem::replace(&mut c.warned_no_roi, true) {
+                        eprintln!("facelight: {e}; leaving the camera's controls alone");
+                    }
+                    drop(dev);
+                    return finish_start(&mut c, None);
+                }
             }
             if c.s.verbose {
                 let locks: Vec<String> =
@@ -181,6 +186,10 @@ fn start_session(ctl: &Rc<RefCell<Ctl>>) {
             }
         }
     }
+    finish_start(&mut c, roi);
+}
+
+fn finish_start(c: &mut Ctl, roi: Option<HwAe>) {
     let now = c.now();
     let threshold = c.s.threshold;
     c.session = Some(Session {
@@ -337,6 +346,30 @@ fn on_frame(ctl: &Rc<RefCell<Ctl>>, stream: &pw::stream::Stream) {
     unsafe { stream.queue_raw_buffer(newest) };
 }
 
+impl Session {
+    fn take_stream(&mut self) -> Option<(StreamRc, Option<pw::stream::StreamListener<()>>)> {
+        let s = self.stream.take()?;
+        self.fmt = None;
+        Some((s, self._listener.take()))
+    }
+}
+
+/// Arms the control tick only on idle ↔ busy changes.
+#[derive(Default, Debug)]
+pub struct TickGate {
+    armed: bool,
+}
+
+impl TickGate {
+    /// Returns the new state when the timer must be (re)armed or disarmed.
+    pub fn update(&mut self, busy: bool) -> Option<bool> {
+        (busy != self.armed).then(|| {
+            self.armed = busy;
+            busy
+        })
+    }
+}
+
 fn stop_session(ctl: &Rc<RefCell<Ctl>>) {
     let sess = ctl.borrow_mut().session.take();
     let Some(mut sess) = sess else { return };
@@ -475,11 +508,15 @@ pub fn run(s: Settings, dev: PathBuf, state_file: Option<PathBuf>) -> Result<(),
     // The control tick runs only while a session is open or a change is pending: idle = no timer.
     type Slot = Rc<std::cell::OnceCell<&'static pw::loop_::TimerSource<'static>>>;
     let slot: Slot = Rc::default();
+    let gate: Rc<RefCell<TickGate>> = Rc::default();
     let arm = {
-        let (ctl, slot) = (ctl.clone(), slot.clone());
+        let slot = slot.clone();
         move |busy: bool| {
-            let _ = ctl; // keeps the state alive as long as the timer
-            if let Some(t) = slot.get() {
+            // Only an idle → busy change arms the timer: PipeWire events must not push the next
+            // tick back (it runs on its own 100 ms period while busy).
+            if gate.borrow_mut().update(busy).is_some()
+                && let Some(t) = slot.get()
+            {
                 let _ = if busy { t.update_timer(Some(TICK), Some(TICK)) } else { t.update_timer(None, None) };
             }
         }
@@ -550,7 +587,15 @@ pub fn run(s: Settings, dev: PathBuf, state_file: Option<PathBuf>) -> Result<(),
                     c.camera = None;
                 }
                 c.observe();
+                // The last app left: let go of the stream now (an app switching to direct V4L2
+                // must not find the camera busy); the controls are restored after the debounce.
+                let pw_users = c.pw_users();
+                let taken = c.session.as_mut().filter(|_| pw_users == 0).and_then(Session::take_stream);
                 drop(c);
+                if let Some((stream, listener)) = taken {
+                    let _ = stream.disconnect();
+                    drop(listener);
+                }
                 rearm();
             }
         })
@@ -587,4 +632,41 @@ pub fn run(s: Settings, dev: PathBuf, state_file: Option<PathBuf>) -> Result<(),
         return Err("lost PipeWire; exiting so the service restarts".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipewire_events_do_not_push_the_tick_back() {
+        let mut g = TickGate::default();
+        assert_eq!(g.update(true), Some(true)); // armed once
+        for _ in 0..100 {
+            assert_eq!(g.update(true), None); // a storm of registry events: no re-arm
+        }
+        assert_eq!(g.update(false), Some(false));
+        assert_eq!(g.update(false), None);
+    }
+
+    #[test]
+    fn release_is_polled_on_time_despite_events() {
+        // The tick polls every 100 ms while armed; events only feed observations.
+        let mut u = UsageTracker::new(ON_DELAY_S, OFF_DELAY_S);
+        u.observe(true, 0.0);
+        assert_eq!(u.poll(0.5), Some(true));
+        u.observe(false, 1.0);
+        let mut t = 1.0;
+        let mut released = None;
+        while t < 3.0 {
+            u.observe(false, t + 0.01); // unrelated PipeWire churn
+            if u.poll(t) == Some(false) {
+                released = Some(t);
+                break;
+            }
+            t += TICK.as_secs_f64();
+        }
+        let r = released.expect("released");
+        assert!(r >= 2.0 - 1e-9 && r < 2.0 + TICK.as_secs_f64() + 1e-9, "released at {r}");
+    }
 }

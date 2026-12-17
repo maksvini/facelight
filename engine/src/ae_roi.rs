@@ -294,7 +294,8 @@ pub struct RoiCaps {
     pub restore: SensorRect,
     pub min: Option<SensorRect>,
     pub max: Option<SensorRect>,
-    pub auto_default: i32,
+    /// `region_of_interest_auto_ctrls` to put back: the mask found before we touched it.
+    pub auto_restore: i32,
     /// Other controls set for the session (e.g. the frame-rate lock) and their values to put back.
     pub ctrls: Vec<CtrlLock>,
 }
@@ -312,6 +313,7 @@ pub struct CtrlLock {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recorded {
     pub rect: Option<SensorRect>,
+    pub auto: Option<i32>,
     pub ctrls: Vec<(u32, i32)>,
 }
 
@@ -326,8 +328,10 @@ pub fn plan_locks(wanted: &[(u32, i32)], recorded: &[(u32, i32)], current: impl 
         if out.iter().any(|l| l.id == id) {
             continue;
         }
-        let Some(cur) = current(id) else { continue };
-        let restore = recorded.iter().find(|r| r.0 == id).map(|r| r.1).unwrap_or(cur);
+        let rec = recorded.iter().find(|r| r.0 == id).map(|r| r.1);
+        // A recorded value is restored even if the control cannot be read right now (EIO...):
+        // dropping it would leave the camera as we set it.
+        let Some(restore) = rec.or_else(|| current(id)) else { continue };
         let value = wanted.iter().find(|w| w.0 == id).map(|w| w.1).unwrap_or(restore);
         out.push(CtrlLock { id, value, restore });
     }
@@ -362,10 +366,10 @@ pub fn covers(outer: SensorRect, inner: SensorRect) -> bool {
         && end(outer.top, outer.height) >= end(inner.top, inner.height)
 }
 
-/// Rectangle to restore: `found` (the value before we touched it, or one recorded by an earlier
-/// run that crashed) if it covers the driver default, else the default.
-pub fn restore_target(found: Option<SensorRect>, default: SensorRect) -> SensorRect {
-    found.filter(|f| covers(*f, default)).unwrap_or(default)
+/// Rectangle to restore: the one recorded before an earlier run touched the camera, else the
+/// current one (we have not written anything yet: a record is always made before the first write).
+pub fn restore_target(found: Option<SensorRect>, current: SensorRect) -> SensorRect {
+    found.unwrap_or(current)
 }
 
 impl V4l2RoiDevice {
@@ -396,22 +400,25 @@ impl V4l2RoiDevice {
         let min = sys::get_rect(raw, id, sys::V4L2_CTRL_WHICH_MIN_VAL).ok();
         let max = sys::get_rect(raw, id, sys::V4L2_CTRL_WHICH_MAX_VAL).ok();
         let auto_id = sys::V4L2_CID_UVC_REGION_OF_INTEREST_AUTO;
-        let auto_default = sys::get_int(raw, auto_id, sys::V4L2_CTRL_WHICH_DEF_VAL)
+        let auto_current = sys::get_int(raw, auto_id, sys::V4L2_CTRL_WHICH_CUR_VAL)
             .map_err(|e| io::Error::new(e.kind(), format!("no region_of_interest_auto_ctrls control ({e})")))?;
         if let Ok(mask) = sys::get_int(raw, auto_id, sys::V4L2_CTRL_WHICH_MAX_VAL)
             && mask & sys::V4L2_UVC_REGION_OF_INTEREST_AUTO_EXPOSURE == 0
         {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "camera cannot meter exposure on the ROI"));
         }
-        let restore = restore_target(found.rect.or(Some(current)), default);
+        // Exactly what was there before us: the record of an earlier run if any (the current
+        // value may be ours), else the current value. Never the driver default.
+        let restore = restore_target(found.rect, current);
+        let auto_restore = found.auto.unwrap_or(auto_current);
         let ctrls = plan_locks(locks, &found.ctrls, |id| sys::get_int(raw, id, sys::V4L2_CTRL_WHICH_CUR_VAL).ok());
-        let caps = RoiCaps { default, restore, min, max, auto_default, ctrls };
+        let caps = RoiCaps { default, restore, min, max, auto_restore, ctrls };
         let dev = Self { fd, path: path.to_owned(), caps };
         set_emergency(Some(Emergency {
             path: dev.path.clone(),
             rect: restore,
             fallback: default,
-            auto: auto_default,
+            auto: auto_restore,
             ctrls: dev.caps.ctrls.clone(),
         }));
         Ok(dev)
@@ -455,7 +462,7 @@ impl RoiControls for V4l2RoiDevice {
         let id = sys::V4L2_CID_UVC_REGION_OF_INTEREST_RECT;
         // The full sensor may be refused while a narrower mode streams: fall back to the default.
         let a = sys::set_rect(fd, id, self.caps.restore).or_else(|_| sys::set_rect(fd, id, self.caps.default));
-        let b = sys::set_int(fd, sys::V4L2_CID_UVC_REGION_OF_INTEREST_AUTO, self.caps.auto_default);
+        let b = sys::set_int(fd, sys::V4L2_CID_UVC_REGION_OF_INTEREST_AUTO, self.caps.auto_restore);
         let mut c = Ok(());
         for l in &self.caps.ctrls {
             if let Err(e) = sys::set_int(fd, l.id, l.restore) {
@@ -571,17 +578,32 @@ pub fn active_device_file(runtime_dir: Option<&Path>, instance: &str) -> Option<
 
 /// Records the node, the rectangle and the other controls to restore
 /// ("path\nleft top width height\nctrl ID VALUE\n...").
-pub fn record_active_device(file: &Path, dev: &Path, restore: SensorRect, ctrls: &[CtrlLock]) -> io::Result<()> {
+pub fn record_active_device(file: &Path, dev: &Path, caps: &RoiCaps) -> io::Result<()> {
+    let (restore, ctrls) = (caps.restore, &caps.ctrls);
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d)?;
     }
     let tmp = file.with_extension("tmp");
     let mut text = format!("{}\n{} {} {} {}\n", dev.display(), restore.left, restore.top, restore.width, restore.height);
+    text.push_str(&format!("auto {}\n", caps.auto_restore));
     for l in ctrls {
         text.push_str(&format!("ctrl {} {}\n", l.id, l.restore));
     }
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, file)
+}
+
+/// Records what to restore before the first write. Without a record a crash could not be undone,
+/// so on failure nothing may be changed: the error says why, and the device is disarmed.
+pub fn record_before_writing(file: Option<&Path>, dev: &V4l2RoiDevice) -> Result<(), String> {
+    let res = match file {
+        None => Err("no $XDG_RUNTIME_DIR to record the camera's settings in".to_owned()),
+        Some(f) => record_active_device(f, &dev.path, &dev.caps).map_err(|e| format!("cannot write {} ({e})", f.display())),
+    };
+    if res.is_err() {
+        set_emergency(None);
+    }
+    res
 }
 
 pub fn read_active_device(file: &Path) -> Option<(PathBuf, Recorded)> {
@@ -598,16 +620,31 @@ pub fn read_active_device(file: &Path) -> Option<(PathBuf, Recorded)> {
             _ => None,
         }
     });
-    let ctrls = lines
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            match (w.next(), w.next().and_then(|x| x.parse().ok()), w.next().and_then(|x| x.parse().ok())) {
-                (Some("ctrl"), Some(id), Some(v)) => Some((id, v)),
-                _ => None,
+    let (mut auto, mut ctrls) = (None, Vec::new());
+    for l in lines {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        match w[..] {
+            ["auto", v] => auto = v.parse().ok(),
+            ["ctrl", id, v] => {
+                if let (Ok(id), Ok(v)) = (id.parse(), v.parse()) {
+                    ctrls.push((id, v));
+                }
             }
-        })
-        .collect();
-    Some((PathBuf::from(path), Recorded { rect, ctrls }))
+            _ => {}
+        }
+    }
+    Some((PathBuf::from(path), Recorded { rect, auto, ctrls }))
+}
+
+/// Ends a `--reset-roi`: the record is removed only if every control was put back, so a failed
+/// reset (camera busy, EIO) can simply be run again.
+pub fn finish_reset<T>(file: Option<&Path>, res: io::Result<T>) -> io::Result<T> {
+    if res.is_ok()
+        && let Some(f) = file
+    {
+        clear_active_device(f);
+    }
+    res
 }
 
 pub fn clear_active_device(file: &Path) {
@@ -1089,8 +1126,9 @@ mod tests {
         assert_eq!(read_active_device(&f), None);
         let full = SensorRect { left: 0, top: 0, width: 2596, height: 1948 };
         let lock = CtrlLock { id: 0x009a0903, value: 0, restore: 1 };
-        record_active_device(&f, Path::new("/dev/video2"), full, &[lock]).unwrap();
-        let want = Recorded { rect: Some(full), ctrls: vec![(0x009a0903, 1)] };
+        let caps = RoiCaps { default: full, restore: full, min: None, max: None, auto_restore: 0, ctrls: vec![lock] };
+        record_active_device(&f, Path::new("/dev/video2"), &caps).unwrap();
+        let want = Recorded { rect: Some(full), auto: Some(0), ctrls: vec![(0x009a0903, 1)] };
         assert_eq!(read_active_device(&f), Some((PathBuf::from("/dev/video2"), want)));
         clear_active_device(&f);
         assert_eq!(read_active_device(&f), None);
@@ -1098,15 +1136,30 @@ mod tests {
     }
 
     #[test]
-    fn restore_prefers_the_found_full_sensor_over_the_mode_default() {
+    fn restore_is_exactly_what_was_found_never_the_default() {
         let mode = SensorRect { left: 0, top: 243, width: 2592, height: 1458 };
         let factory = SensorRect { left: 0, top: 0, width: 2596, height: 1948 };
-        let face = SensorRect { left: 900, top: 600, width: 800, height: 800 };
-        assert_eq!(restore_target(Some(factory), mode), factory);
-        // A face window left behind by a crash is not "as we found it".
-        assert_eq!(restore_target(Some(face), mode), mode);
-        assert_eq!(restore_target(None, mode), mode);
+        let user = SensorRect { left: 900, top: 600, width: 800, height: 800 };
+        // Current value, whatever it is (a user's own narrow window included).
+        assert_eq!(restore_target(None, user), user);
+        assert_eq!(restore_target(None, factory), factory);
+        // After a crash the current value is ours: the record wins.
+        assert_eq!(restore_target(Some(factory), user), factory);
         assert!(covers(factory, mode) && !covers(mode, factory));
+    }
+
+    #[test]
+    fn failed_reset_keeps_the_record() {
+        let dir = std::env::temp_dir().join(format!("facelight-reset-{}", std::process::id()));
+        let f = active_device_file(Some(&dir), "x").unwrap();
+        let full = SensorRect { left: 0, top: 0, width: 2596, height: 1948 };
+        let caps = RoiCaps { default: full, restore: full, min: None, max: None, auto_restore: 1, ctrls: vec![] };
+        record_active_device(&f, Path::new("/dev/video0"), &caps).unwrap();
+        assert!(finish_reset(Some(&f), Err::<(), _>(io::Error::other("EIO"))).is_err());
+        assert!(read_active_device(&f).is_some(), "kept for a retry");
+        assert!(finish_reset(Some(&f), Ok(())).is_ok());
+        assert!(read_active_device(&f).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1120,8 +1173,10 @@ mod tests {
         assert_eq!(plan_locks(&[(1, 0), (9, 0)], &[], cur), vec![CtrlLock { id: 1, value: 0, restore: 1 }]);
         // After a crash the current value may be ours: the record wins.
         assert_eq!(plan_locks(&[(1, 0)], &[(1, 1)], |_| Some(0)), vec![CtrlLock { id: 1, value: 0, restore: 1 }]);
-        // --reset-roi: nothing wanted, recorded controls are still put back.
+        // --reset-roi: nothing wanted, recorded controls are still put back...
         assert_eq!(plan_locks(&[], &[(2, 3)], cur), vec![CtrlLock { id: 2, value: 3, restore: 3 }]);
+        // ...even if reading the control fails at the moment.
+        assert_eq!(plan_locks(&[], &[(1, 1)], |_| None), vec![CtrlLock { id: 1, value: 1, restore: 1 }]);
     }
 
     #[test]
